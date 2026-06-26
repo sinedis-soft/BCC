@@ -64,6 +64,8 @@ class Settings(BaseSettings):
 
     min_test_amount_kzt: float = Field(355.0, alias="BCC_MIN_TEST_AMOUNT_KZT")
     payment_link_ttl_minutes: int = Field(1440, alias="PAYMENT_LINK_TTL_MINUTES")
+    bank_payment_request_ttl_minutes: int = Field(60, alias="BANK_PAYMENT_REQUEST_TTL_MINUTES")
+    bank_payment_request_refresh_margin_minutes: int = Field(5, alias="BANK_PAYMENT_REQUEST_REFRESH_MARGIN_MINUTES")
 
     log_level: str = Field("INFO", alias="LOG_LEVEL")
     bank_log_file: str = Field(str(BASE_DIR / "bcc_bank_exchange.log"), alias="BANK_LOG_FILE")

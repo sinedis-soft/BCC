@@ -26,7 +26,13 @@ from app.core.shared import (
     same_utc_date,
     split_phone,
 )
-from app.db import get_payment_session_by_token, immediate_transaction, update_payment_session
+from app.db import (
+    get_payment_attempt_by_order,
+    get_payment_session_by_token,
+    immediate_transaction,
+    update_payment_attempt,
+    update_payment_session,
+)
 from app.settings import settings
 
 
@@ -386,7 +392,13 @@ async def bcc_refund_for_session(session: dict, refund_amount, utc_now) -> dict:
     return {"request_payload": payload, "response": response_data, "trtype": trtype.value}
 
 
-async def record_status_check_history(token: str, history_item: dict, *, last_notify_trtype: str) -> None:
+async def record_status_check_history(
+    token: str,
+    history_item: dict,
+    *,
+    last_notify_trtype: str,
+    order_id: str | None = None,
+) -> None:
     try:
         with immediate_transaction() as conn:
             session = get_payment_session_by_token(token, conn=conn)
@@ -402,6 +414,16 @@ async def record_status_check_history(token: str, history_item: dict, *, last_no
                 expected_version=session["version"],
                 conn=conn,
             )
+            attempt = get_payment_attempt_by_order(order_id, conn=conn) if order_id else None
+            if attempt:
+                update_payment_attempt(
+                    attempt["order_id"],
+                    {
+                        "status_checks_json": append_json_list(attempt.get("status_checks_json"), history_item),
+                        "updated_at": iso_now(),
+                    },
+                    conn=conn,
+                )
     except Exception as exc:
         log_exception("status_check_history_update_failed", exc)
 
@@ -439,6 +461,7 @@ async def bcc_status_check_for_session(
         session["token"],
         history_item,
         last_notify_trtype=BccTrType.STATUS_CHECK.value,
+        order_id=session["order_id"],
     )
     return response_data
 

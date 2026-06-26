@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta
+
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 import json
@@ -9,6 +11,8 @@ from app.core.shared import (
     bank_log_notify_callback,
     build_idempotency_key,
     decimal_to_str,
+    generate_merch_rn_id,
+    generate_order_id,
     html_message,
     iso_now,
     log_exception,
@@ -22,14 +26,19 @@ from app.core.shared import (
     utc_now,
 )
 from app.db import (
+    create_payment_attempt,
     create_payment_operation,
     finish_payment_operation,
+    get_latest_payment_attempt_by_session_token,
     get_latest_payment_session_by_deal_id,
+    get_payment_attempt_by_order,
     get_payment_operation,
     get_payment_session_by_order,
     get_payment_session_by_token,
+    hydrate_session_with_attempt,
     immediate_transaction,
     list_recent_payments,
+    update_payment_attempt,
     update_payment_session,
 )
 from app.domain.status_machine import (
@@ -58,6 +67,22 @@ from app.services.payment_service import create_payment_session_for_deal, get_st
 from app.settings import settings
 
 router = APIRouter()
+
+
+def attempt_is_usable(attempt: dict | None) -> bool:
+    if not attempt:
+        return False
+    if attempt.get("status") not in {PaymentStatus.PENDING.value, PaymentStatus.CREATED.value}:
+        return False
+    if not attempt.get("bcc_payload_json"):
+        return False
+
+    refresh_at = utc_now() + timedelta(minutes=settings.bank_payment_request_refresh_margin_minutes)
+    return attempt.get("expires_at") and refresh_at < datetime.fromisoformat(attempt["expires_at"])
+
+
+def build_attempt_session(session: dict, attempt: dict | None) -> dict:
+    return hydrate_session_with_attempt(session, attempt) if attempt else session
 
 
 @router.get("/")
@@ -100,29 +125,52 @@ async def pay_page(token: str, request: Request):
 
         payload = None
         mac_data_len = None
+        attempt = get_latest_payment_attempt_by_session_token(token, conn=conn)
 
-        if current_status == PaymentStatus.PENDING and session.get("bcc_payload_json"):
-            payload = parse_json_object(session.get("bcc_payload_json"))
+        if attempt_is_usable(attempt):
+            payload = parse_json_object(attempt.get("bcc_payload_json"))
             if payload:
                 payload["AMOUNT"] = decimal_to_str(parse_decimal_amount(payload.get("AMOUNT")))
                 mac_data_len = len(build_mac_data_trtype_1({**payload, "P_SIGN": ""}))
+                session = build_attempt_session(session, attempt)
 
         if payload is None:
-            payload, mac_data = build_bcc_payload_from_session(session, client_ip)
+            attempt_now = utc_now()
+            attempt_order_id = session["order_id"] if not attempt and not session.get("bcc_payload_json") else generate_order_id(session["deal_id"])
+            attempt_merch_rn_id = session.get("merch_rn_id") if not attempt else generate_merch_rn_id()
+            attempt_session = {**session, "order_id": attempt_order_id, "merch_rn_id": attempt_merch_rn_id}
+            payload, mac_data = build_bcc_payload_from_session(attempt_session, client_ip)
+            payload_json = json.dumps(payload, ensure_ascii=False)
             mac_data_len = len(mac_data)
+            attempt_expires_at = attempt_now + timedelta(minutes=settings.bank_payment_request_ttl_minutes)
+            attempt = create_payment_attempt(
+                {
+                    "session_token": token,
+                    "order_id": attempt_order_id,
+                    "merch_rn_id": attempt_merch_rn_id,
+                    "bcc_payload_json": payload_json,
+                    "status": PaymentStatus.PENDING.value,
+                    "bank_status": "FORM_RENDERED",
+                    "created_at": attempt_now.isoformat(),
+                    "expires_at": attempt_expires_at.isoformat(),
+                    "updated_at": attempt_now.isoformat(),
+                },
+                conn=conn,
+            )
             session = update_payment_session(
                 token,
                 {
                     "status": PaymentStatus.PENDING.value,
                     "opened_at": session.get("opened_at") or iso_now(),
-                    "started_at": session.get("started_at") or iso_now(),
-                    "bcc_payload_json": json.dumps(payload, ensure_ascii=False),
+                    "started_at": iso_now(),
+                    "bcc_payload_json": payload_json,
                     "bank_status": "FORM_RENDERED",
                     "updated_at": iso_now(),
                 },
                 expected_version=session["version"],
                 conn=conn,
             )
+            session = build_attempt_session(session, attempt)
 
     log_json(
         "payment_form_rendered",
@@ -163,7 +211,10 @@ async def bcc_backref(request: Request):
     bank_log_backref(data, request.method)
 
     order_id = str(data.get("ORDER", "")).strip()
-    session = get_payment_session_by_order(order_id) if order_id else None
+    attempt = get_payment_attempt_by_order(order_id) if order_id else None
+    session = get_payment_session_by_token(attempt["session_token"]) if attempt else (get_payment_session_by_order(order_id) if order_id else None)
+    if session and attempt:
+        session = build_attempt_session(session, attempt)
 
     title = "Возврат с платёжной страницы"
     if session:
@@ -204,11 +255,13 @@ async def bcc_notify(request: Request):
     if not order_id:
         raise HTTPException(status_code=400, detail="ORDER is missing")
 
-    session = get_payment_session_by_order(order_id)
+    attempt = get_payment_attempt_by_order(order_id)
+    session = get_payment_session_by_token(attempt["session_token"]) if attempt else get_payment_session_by_order(order_id)
     if not session:
         raise HTTPException(status_code=404, detail="Payment session not found for ORDER")
+    session_for_bank = build_attempt_session(session, attempt)
 
-    trtype = validate_notify_invariants(session, data)
+    trtype = validate_notify_invariants(session_for_bank, data)
     notify_idempotency_key = build_idempotency_key(
         "notify",
         {
@@ -222,7 +275,7 @@ async def bcc_notify(request: Request):
         operation, created = create_payment_operation(
             operation_type="notify",
             idempotency_key=notify_idempotency_key,
-            session_token=session["token"],
+            session_token=session_for_bank["token"],
             status="processing",
             request_json=stable_json_dumps({"order_id": order_id, "trtype": trtype.value, "data": data}),
             created_at=iso_now(),
@@ -247,9 +300,10 @@ async def bcc_notify(request: Request):
             tran_trtype=tran_trtype,
         )
         await record_status_check_history(
-            session["token"],
+            session_for_bank["token"],
             history_item,
             last_notify_trtype=BccTrType.STATUS_CHECK.value,
+            order_id=order_id,
         )
 
         with immediate_transaction() as conn:
@@ -265,19 +319,21 @@ async def bcc_notify(request: Request):
 
         return JSONResponse({"ok": True, "ignored": True, "trtype": BccTrType.STATUS_CHECK.value})
 
-    verification = await verify_notify_with_bank(session, data, trtype)
+    verification = await verify_notify_with_bank(session_for_bank, data, trtype)
     bank_result = verification["bank_result"]
     raw_result = str(bank_result.get("RESULT") or bank_result.get("RC") or bank_result.get("STATUS") or "").strip().upper()
 
     with immediate_transaction() as conn:
-        current = get_payment_session_by_order(order_id, conn=conn)
+        current_attempt = get_payment_attempt_by_order(order_id, conn=conn)
+        current = get_payment_session_by_token(current_attempt["session_token"], conn=conn) if current_attempt else get_payment_session_by_order(order_id, conn=conn)
         if not current:
             raise HTTPException(status_code=404, detail="Payment session not found for ORDER")
+        current_for_bank = build_attempt_session(current, current_attempt)
 
-        validate_notify_invariants(current, data)
+        validate_notify_invariants(current_for_bank, data)
         if trtype == BccTrType.PAYMENT:
             fields = apply_payment_callback_update(
-                current,
+                current_for_bank,
                 raw_result=raw_result,
                 data=data,
                 bank_result=bank_result,
@@ -285,7 +341,7 @@ async def bcc_notify(request: Request):
             )
         elif trtype in {BccTrType.REFUND, BccTrType.REVERSAL}:
             fields = apply_refund_callback_update(
-                current,
+                current_for_bank,
                 trtype=trtype.value,
                 raw_result=raw_result,
                 data=data,
@@ -300,6 +356,12 @@ async def bcc_notify(request: Request):
             expected_version=current["version"],
             conn=conn,
         )
+        if current_attempt:
+            update_payment_attempt(
+                current_attempt["order_id"],
+                {**fields, "status": updated["status"]},
+                conn=conn,
+            )
 
         operation = get_payment_operation("notify", notify_idempotency_key, conn=conn)
         if operation:
@@ -424,8 +486,10 @@ async def manual_bcc_status_check(deal_id: int, tran_trtype: str = "1"):
     if not session:
         raise HTTPException(status_code=404, detail="Payment session not found for deal")
 
+    attempt = get_latest_payment_attempt_by_session_token(session["token"])
+    session_for_bank = build_attempt_session(session, attempt)
     parsed_tran_trtype = BccTranTrType.from_value(tran_trtype)
-    return await bcc_status_check_for_session(session, tran_trtype=parsed_tran_trtype)
+    return await bcc_status_check_for_session(session_for_bank, tran_trtype=parsed_tran_trtype)
 
 
 @router.post("/payments/refund/{deal_id}")
@@ -457,9 +521,11 @@ async def bitrix_webhook_status(
     if not session:
         raise HTTPException(status_code=404, detail="Payment session not found for deal")
 
+    attempt = get_latest_payment_attempt_by_session_token(session["token"])
+    session_for_bank = build_attempt_session(session, attempt)
     parsed_tran_trtype = BccTranTrType.from_value(tranTrtype)
     local_result = get_status_for_deal(dealId)
-    bcc_result = await bcc_status_check_for_session(session, tran_trtype=parsed_tran_trtype)
+    bcc_result = await bcc_status_check_for_session(session_for_bank, tran_trtype=parsed_tran_trtype)
 
     return {
         "ok": True,
