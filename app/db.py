@@ -156,6 +156,31 @@ def init_db():
 
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS payment_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_token TEXT NOT NULL,
+                order_id TEXT NOT NULL UNIQUE,
+                merch_rn_id TEXT,
+                bcc_payload_json TEXT,
+                status TEXT NOT NULL,
+                bank_status TEXT,
+                callback_json TEXT,
+                status_checks_json TEXT,
+                result_code TEXT,
+                rc_code TEXT,
+                rrn TEXT,
+                int_ref TEXT,
+                callback_received_at TEXT,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (session_token) REFERENCES payment_sessions(token) ON DELETE CASCADE
+            )
+            """
+        )
+
+        conn.execute(
+            """
             CREATE INDEX IF NOT EXISTS idx_payment_sessions_deal_id
             ON payment_sessions(deal_id)
             """
@@ -208,6 +233,28 @@ def init_db():
             """
             CREATE INDEX IF NOT EXISTS idx_payment_operations_type_key
             ON payment_operations(operation_type, idempotency_key)
+            """
+        )
+
+
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_payment_attempts_session_token
+            ON payment_attempts(session_token)
+            """
+        )
+
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_payment_attempts_order_id
+            ON payment_attempts(order_id)
+            """
+        )
+
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_payment_attempts_expires_at
+            ON payment_attempts(expires_at)
             """
         )
 
@@ -517,6 +564,119 @@ def finish_payment_operation(
         (operation_id,),
     ).fetchone()
     return row_to_dict(row)
+
+
+
+def create_payment_attempt(data: dict, conn: sqlite3.Connection) -> dict:
+    conn.execute(
+        """
+        INSERT INTO payment_attempts (
+            session_token, order_id, merch_rn_id, bcc_payload_json, status,
+            bank_status, created_at, expires_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            data["session_token"],
+            data["order_id"],
+            data.get("merch_rn_id"),
+            data.get("bcc_payload_json"),
+            data["status"],
+            data.get("bank_status"),
+            data["created_at"],
+            data["expires_at"],
+            data["updated_at"],
+        ),
+    )
+    row = conn.execute("SELECT * FROM payment_attempts WHERE order_id = ?", (data["order_id"],)).fetchone()
+    return row_to_dict(row)
+
+
+def get_payment_attempt_by_order(order_id: str, conn: sqlite3.Connection | None = None) -> Optional[dict]:
+    query = "SELECT * FROM payment_attempts WHERE order_id = ? LIMIT 1"
+    if conn is None:
+        with get_db() as local_conn:
+            return row_to_dict(local_conn.execute(query, (order_id,)).fetchone())
+    return row_to_dict(conn.execute(query, (order_id,)).fetchone())
+
+
+def get_latest_payment_attempt_by_session_token(
+    session_token: str,
+    conn: sqlite3.Connection | None = None,
+) -> Optional[dict]:
+    query = """
+        SELECT *
+        FROM payment_attempts
+        WHERE session_token = ?
+        ORDER BY id DESC
+        LIMIT 1
+    """
+    if conn is None:
+        with get_db() as local_conn:
+            return row_to_dict(local_conn.execute(query, (session_token,)).fetchone())
+    return row_to_dict(conn.execute(query, (session_token,)).fetchone())
+
+
+def update_payment_attempt(
+    order_id: str,
+    fields: dict,
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> Optional[dict]:
+    allowed_columns = {
+        "status",
+        "bank_status",
+        "bcc_payload_json",
+        "callback_json",
+        "status_checks_json",
+        "result_code",
+        "rc_code",
+        "rrn",
+        "int_ref",
+        "callback_received_at",
+        "updated_at",
+    }
+    payload = {k: v for k, v in fields.items() if k in allowed_columns}
+    if not payload:
+        return get_payment_attempt_by_order(order_id, conn=conn)
+
+    owns_conn = conn is None
+    if owns_conn:
+        ctx = immediate_transaction()
+        conn = ctx.__enter__()
+
+    try:
+        set_clause = ", ".join([f"{key} = ?" for key in payload.keys()])
+        conn.execute(
+            f"UPDATE payment_attempts SET {set_clause} WHERE order_id = ?",
+            list(payload.values()) + [order_id],
+        )
+        row = conn.execute("SELECT * FROM payment_attempts WHERE order_id = ?", (order_id,)).fetchone()
+        result = row_to_dict(row)
+        if owns_conn:
+            ctx.__exit__(None, None, None)
+        return result
+    except Exception as exc:
+        if owns_conn:
+            ctx.__exit__(type(exc), exc, exc.__traceback__)
+        raise
+
+
+def hydrate_session_with_attempt(session: dict, attempt: dict | None) -> dict:
+    if not attempt:
+        return session
+    hydrated = dict(session)
+    hydrated["order_id"] = attempt["order_id"]
+    hydrated["merch_rn_id"] = attempt.get("merch_rn_id")
+    hydrated["bcc_payload_json"] = attempt.get("bcc_payload_json")
+    hydrated["bank_status"] = attempt.get("bank_status") or session.get("bank_status")
+    hydrated["result_code"] = attempt.get("result_code") or session.get("result_code")
+    hydrated["rc_code"] = attempt.get("rc_code") or session.get("rc_code")
+    hydrated["rrn"] = attempt.get("rrn") or session.get("rrn")
+    hydrated["int_ref"] = attempt.get("int_ref") or session.get("int_ref")
+    hydrated["callback_json"] = attempt.get("callback_json") or session.get("callback_json")
+    hydrated["callback_received_at"] = attempt.get("callback_received_at") or session.get("callback_received_at")
+    return hydrated
 
 
 def list_recent_payments(limit: int) -> list[dict]:
